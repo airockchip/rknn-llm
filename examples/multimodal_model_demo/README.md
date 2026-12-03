@@ -106,7 +106,7 @@ python export/export_rkllm.py --path /path/to/Qwen2-VL-model --target-platform r
 In the `deploy` directory, we provide example code for board-side inference. This code demonstrates the process of "image/audio input to image/audio features," where an input image or audio is processed to output its corresponding features. These features are then used by the RKLLM model for multimodal content inference.
 
 ### 1. Compile and Build
-Users can directly compile the example code by running the `deploy/build-linux.sh` or `deploy/build-android.sh` script (replacing the cross-compiler path with the actual path). This will generate an `install/demo_Linux_aarch64` folder in the `deploy` directory, containing the executables `imgenc`, `audioenc`, `demo`, and the `lib` folder.
+Users can directly compile the example code by running the `deploy/build-linux.sh` or `deploy/build-android.sh` script. For Linux, the script uses the Arm GCC toolchain in `~/opts` if present, or finds an AArch64 GCC cross-compiler on `PATH`. Set `GCC_COMPILER_PREFIX` to use another toolchain (for example, `GCC_COMPILER_PREFIX=/usr/bin/aarch64-linux-gnu ./build-linux.sh`). For Android, replace the toolchain path in the script with the actual path. This will generate an `install/demo_Linux_aarch64` folder in the `deploy` directory, containing the executables `imgenc`, `audioenc`, `demo`, and the `lib` folder.
 
 **'img_start', 'img_end', 'img_content', 'audio_start', 'audio_end' and 'audio_content' in src/main.cpp should be set specially.** Pass `""` for a modality (image or audio) and its encoder model path to disable that modality.
 
