@@ -1,168 +1,239 @@
-# multimodal model demo
-1. This demo demonstrates how to deploy multimodal model. The Vision + Projector component and the Audio encoder are exported as RKNN models using the `rknn-toolkit2`, while the LLM component is exported as an RKLLM model using the `rkllm-toolkit`.
-2. The open-source models used in this demo are available at: [Qwen2-VL-2B](https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct), [Qwen2-VL-7B](https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct), [Gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it). 
+# RKLLM multimodal demo
 
-## 1. Requirements
-```text
-rkllm-toolkit>=1.3.0
-rknn-toolkit2>=2.3.2
-```
+Ask questions about an image, an audio clip or both. The [demo](deploy/src/main.cpp)
+runs the encoders with RKNN, then sends the embeddings and prompt to RKLLM.
+It encodes each media file once at startup and reuses the embeddings when
+a prompt contains `<image>` or `<audio>`.
 
-rknn-toolkit2 installation guide：
+Run the host commands from `examples/multimodal_model_demo` in the repository.
+The walkthrough uses [Qwen2-VL-2B-Instruct](https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct)
+on RK3588. [Qwen2-VL-7B-Instruct](https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct)
+uses the same commands with its own weights. If you already have matching
+`.rknn` and `.rkllm` files, go to [Build and deploy](#build-and-deploy).
 
-pip install rknn-toolkit2 -i https://mirrors.aliyun.com/pypi/simple
+## Prepare the host
 
-## 2. HuggingFace Demo
+- For language model conversion, install RKLLM-Toolkit 2.0.0 on x86-64 Linux
+  with Python 3.10, 3.11 or 3.12. Use the matching
+  [wheel and requirements](../../rkllm-toolkit/packages).
+- For the vision and audio encoders, use PyTorch, Transformers and ONNX
+  to export the model, then RKNN-Toolkit2 2.3.2 or later to build the RKNN file.
+  The Qwen2-VL example uses PyTorch 2.6.0, Transformers 5.8.0 and ONNX 1.17.0.
+  You can run the RKNN conversion in a separate Python environment.
+- The [RKLLM Runtime 2.0.0](../../rkllm-runtime) and [RKNN Runtime](../3rdparty/rknn)
+  libraries for the target are packaged by the build scripts.
 
-```bash
-# modify the modelpath in infer.py
-cd examples/multimodal_model_demo
-python infer.py
-# expect results:
-["The image depicts an astronaut in a white spacesuit, reclining on a green chair with his feet up. He is holding a green beer bottle in his right hand. The astronaut is on a moon-like surface, with the Earth visible in the background. The scene is set against a backdrop of stars and the moon's surface, creating a surreal and whimsical atmosphere."]
-```
+Use the same source model for the encoders and the language model. Set the
+target platform in both conversions and select a supported NPU core count.
 
-## 3. Model Conversion
-- ### convert to onnx
+| Platform | NPU core counts |
+| --- | --- |
+| `rk3588` | 1, 2, 3 |
+| `rk3576` | 1, 2 |
+| `rk3562`, `rv1126b` | 1 |
 
-1. Export the Vision + Projector component of the Qwen2-VL model to an ONNX model using the `export/export_vision_qwen2.py` script.
+## Convert Qwen2-VL
 
-2. Since RKNN currently supports only `float32`, if the data type is restricted when loading weights, you need to set the `"use_flash_attn"` parameter in `config.json` to `false`.
-
-```bash
-# First time to generate cu_seqlens and rotary_pos_emb, need to set 'step' to 1
-python export/export_vision_qwen2.py --step 1 --path /path/to/Qwen2-VL-model --batch 1 --height 392 --width 392
-# Second time to export onnx model, need to set 'step' to any number except 1
-python export/export_vision_qwen2.py --step 0 --path /path/to/Qwen2-VL-model --savepath /path/to/save/qwen2-vl-vision.onnx --batch 1 --height 392 --width 392
-```
-
-Note: if change the batch, height and width, the cu_seqlens and rotary_pos_emb must be re-generated.
-
-3. If you want to convert models such as Qwen2.5-VL, Qwen3-VL, MiniCPM-V-2_6, SmolVLM, DeepSeekOCR, Qwen3.5 or InternVL3, please use the script export/export_vision.py instead.
-
-4. When converting the DeepSeekOCR vision model to onnx, you need to set the `antialias` attribute to `False` for all `F.interpolate` calls in the `deepencoder.py` file.
+Set `MODEL` to the downloaded model directory. Optionally run the
+[Transformers example](infer.py) to see a description of `data/demo.jpg`.
 
 ```bash
-1、pip install onnx==1.18.0
-2、python export/export_vision.py --path=/path/to/DeepSeek-OCR --model_name=deepseekocr --height=448 --width=448
-3、python export/export_vision_rknn.py --path=./onnx/deepseekocr_vision.onnx --model_name=deepseekocr --height=448 --width=448
+MODEL=/path/to/Qwen2-VL-2B-Instruct
+python infer.py --path "$MODEL"
 ```
 
-5. The code for converting Qwen3-VL vision to RKNN is as follows.
+### Vision encoder
+
+Use the same dimensions in both commands. The Qwen2-VL exporter calculates
+the position data for a fixed grid and exports one RGB input named `pixel`.
+For a different resolution, use multiples of 28 and repeat both commands.
 
 ```bash
-1、pip install transformers==4.57.0
-2、python export/export_vision.py --path=/path/to/Qwen3-VL --model_name=qwen3-vl --height=448 --width=448
-3、python export/export_vision_rknn.py --path=./onnx/qwen3-vl_vision.onnx --model_name=qwen3-vl --height=448 --width=448
+python export/export_vision_qwen2.py --path "$MODEL" --batch 1 \
+    --height 392 --width 392 --savepath onnx/qwen2-vl-vision.onnx
+python export/export_vision_rknn.py --model_name qwen2-vl \
+    --path onnx/qwen2-vl-vision.onnx --target-platform rk3588 \
+    --height 392 --width 392
 ```
 
-6. The code for converting Gemma-4-E2B-it vision to RKNN is as follows.
+The output is `rknn/qwen2-vl-vision_rk3588.rknn`.
+
+### Language model
+
+The calibration script uses 20 image and text pairs from MMBench_DEV_EN
+in [data/datasets.json](data/datasets.json). It writes the input embeddings
+to `data/llm_inputs/` and a manifest to `data/llm_inputs.json`. Generate them
+again when you change models. Use `--dataset` to supply a different manifest.
+
 ```bash
-1、pip install transformers==5.8.0 onnx==1.22.0
-2、python export/export_vision_gemma4.py --model_path /path/to/gemma-4-E2B-it --export_vision_path ./onnx/gemma-4-E2B-it-vision.onnx
-3、python export/export_vision_rknn.py --path=./onnx/gemma-4-E2B-it-vision.onnx --model_name=gemma-4 --height=448 --width=448
+python data/make_input_embeds_for_quantize.py --path "$MODEL" --model_type qwen2vl
+python export/export_rkllm.py --path "$MODEL" --target-platform rk3588 \
+    --num_npu_core 3 --quantized_dtype w8a8 --device cpu \
+    --savepath rkllm/qwen2-vl-llm_rk3588.rkllm
 ```
 
-7. The code for converting audio tower + projector of the Gemma-4-E2B-it model to RKNN is as follows.
+## Build and deploy
+
+Use CMake 3.15.1 or later. Choose the commands for your target. The Linux
+compiler prefix includes the trailing dash.
 
 ```bash
-1、pip install transformers==5.8.0 onnx==1.22.0
-2、python export/export_audio_gemma4.py --model_path /path/to/gemma-4-E2B-it --export_audio_path ./onnx/gemma-4-E2B-it-audio.onnx
-3、python export/export_audio_rknn.py --path ./onnx/gemma-4-E2B-it-audio.onnx --target-platform rk3588
+# Linux ARM64
+CROSS_COMPILE=/path/to/bin/aarch64-none-linux-gnu- ./deploy/build-linux.sh
+PACKAGE=deploy/install/demo_Linux_aarch64
+
+# Android ARM64
+ANDROID_NDK_HOME=/path/to/android-ndk-r21e ./deploy/build-android.sh
+PACKAGE=deploy/install/demo_Android_arm64-v8a
 ```
 
-- ### convert to rknn
+For Linux ARM32, use `TARGET_ARCH=armhf` and an ARM hard-float compiler.
+For Android ARM32, use `TARGET_ARCH=armeabi-v7a`. The package names are
+`demo_Linux_armhf` and `demo_Android_armeabi-v7a` respectively.
 
-1. After successfully exporting the ONNX model, you can use the `export/export_vision_rknn.py` script along with the `rknn-toolkit2` tool to convert the ONNX model to an RKNN model.
+If you copy this demo outside the repository, keep both `deploy/` and
+`data/demo.jpg` under the demo directory. Both build scripts accept explicit
+paths to the runtime and encoder dependencies. For example, on Linux use
 
 ```bash
-python export/export_vision_rknn.py --path /path/to/save/qwen2-vl-vision.onnx --target-platform rk3588
+CROSS_COMPILE=/path/to/bin/aarch64-none-linux-gnu- ./deploy/build-linux.sh \
+    -DRKLLM_RUNTIME_ROOT=/path/to/rkllm-runtime \
+    -DRKLLM_THIRD_PARTY_ROOT=/path/to/examples/3rdparty
 ```
 
-2. Convert the audio ONNX model to an RKNN model using the `export/export_audio_rknn.py` script.
+Copy the entire package, including `lib/` and `demo.jpg`, to the board.
+The Android package includes `libomp.so` for the selected ABI.
 
 ```bash
-python export/export_audio_rknn.py --path ./onnx/gemma-4-E2B-it-audio.onnx --target-platform rk3588
-```
-
-- ### convert to rkllm
-
-1. We collected 20 image-text examples from the MMBench_DEV_EN dataset, stored in `data/datasets.json` and `data/datasets`. To use these data, you first need to create `input_embeds` for quantizing the RKLLM model. Run the following code to generate `data/inputs.json`.
-
-```bash
-python data/make_input_embeds_for_quantize.py --path /path/to/Qwen2-VL-model --model_type qwen2vl
-```
-
-2. Use the following code to export the RKLLM model.
-
-```bash
-python export/export_rkllm.py --path /path/to/Qwen2-VL-model --target-platform rk3588 --num_npu_core 3 --quantized_dtype w8a8 --device cpu --savepath /path/to/save/qwen2-vl-llm_rk3588.rkllm
-```
-
-3. When converting DeepSeekOCR, since the model supports only an older version of the transformers library, you need to replace the original file with `modeling_deepseekv2.py` from the `export` directory.
-
-## 4. C++ Demo
-
-In the `deploy` directory, we provide example code for board-side inference. This code demonstrates the process of "image/audio input to image/audio features," where an input image or audio is processed to output its corresponding features. These features are then used by the RKLLM model for multimodal content inference.
-
-### 1. Compile and Build
-Users can directly compile the example code by running the `deploy/build-linux.sh` or `deploy/build-android.sh` script (replacing the cross-compiler path with the actual path). This will generate an `install/demo_Linux_aarch64` folder in the `deploy` directory, containing the executables `imgenc`, `audioenc`, `demo`, and the `lib` folder.
-
-**'img_start', 'img_end', 'img_content', 'audio_start', 'audio_end' and 'audio_content' in src/main.cpp should be set specially.** Pass `""` for a modality (image or audio) and its encoder model path to disable that modality.
-
-```bash
-cd deploy
-# for linux
-./build-linux.sh
-# for android
-./build-android.sh
-# push install dir to device
-adb push ./install/demo_Linux_aarch64 /data
-# push model file to device
-adb push qwen2-vl-vision_rk3588.rknn /data/models
-adb push qwen2-vl-llm_rk3588.rkllm /data/models
-```
-
-### 2. Run Demo
-Enter the `/data/demo_Linux_aarch64` directory on the board and run the example using the following code
-
-```bash
+DEST=/data/local/tmp/rkllm_multimodal
+adb shell mkdir -p "$DEST/models"
+adb push "$PACKAGE/." "$DEST/"
+adb push rknn/qwen2-vl-vision_rk3588.rknn "$DEST/models/"
+adb push rkllm/qwen2-vl-llm_rk3588.rkllm "$DEST/models/"
 adb shell
-cd /data/demo_Linux_aarch64
-# export lib path
-export LD_LIBRARY_PATH=./lib
-# soft link models dir
-ln -s /data/models .
-# run imgenc
-./imgenc models/qwen2-vl-vision_rk3588.rknn demo.jpg 3
-# run audioenc (Gemma-4 audio encoder)
-./audioenc models/gemma-4-E2B-it-audio_rk3588.rknn demo.wav 3
-# run demo(Multimodal Example, image only)
-./demo demo.jpg models/qwen2-vl-vision_rk3588.rknn "" "" models/qwen2-vl-llm_rk3588.rkllm 2048 4096 3 rk3588 "<|vision_start|>" "<|vision_end|>" "<|image_pad|>"
-# run demo(Multimodal Example, image + audio)
-./demo demo.jpg models/gemma-4-E2B-it-vision_rk3588.rknn demo.wav models/gemma-4-E2B-it-audio_rk3588.rknn models/gemma-4-E2B-it_fp16_rk3588.rkllm 2048 4096 3 rk3588 "<|image>" "<image|>" "<|image|>" "<|audio>" "<audio|>" "<|audio|>"
 ```
 
-Note: max_context_len must be larger than text-token-num+image-token-num+audio-token-num+max_new_tokens
+## Run on the board
 
-The user can view the relevant runtime logs in the terminal and obtain the `img_vec.bin` (image features) and `audio_vec.bin` (audio features) files in the current directory, which contain the features corresponding to the input image/audio.
-
-Multimodal Example
-
-```text
-user: <image>What is in the image?
-robot: The image depicts an astronaut on the moon, enjoying a beer. The background shows the Earth and stars, creating a surreal and futuristic scene.
+```sh
+cd /data/local/tmp/rkllm_multimodal
+chmod +x demo imgenc audioenc
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export RKLLM_LOG_LEVEL=1
+./demo demo.jpg models/qwen2-vl-vision_rk3588.rknn "" "" \
+    models/qwen2-vl-llm_rk3588.rkllm 128 4096 3 rk3588
 ```
 
-Audio Example (Gemma-4 audio encoder)
+Enter `1` or type `<image>What is in the image?` to ask about the sample
+image. A prompt without a media placeholder runs as text. Each prompt is
+independent. Use `clear` to clear the cache and `exit` or EOF to quit.
+After a failed request you can keep typing. The program returns a nonzero
+status on exit if any request failed.
 
 ```text
-user: <audio>What did the audio say?
-robot: The audio says "..." 
+./demo image image_encoder audio audio_encoder language_model \
+       max_new_tokens max_context_len rknn_core_num platform \
+       [img_start img_end img_content [audio_start audio_end audio_content]]
 ```
 
-Pure Text Example
-```text
-user: 把这句话翻译成英文: RK3588是新一代高端处理器，具有高算力、低功耗、超强多媒体、丰富数据接口等特点
-robot: The RK3588 is a new generation of high-end processors with high computational power, low power consumption, strong multimedia capabilities, and rich data interfaces.
+- Pass `"" ""` for each unused file and encoder pair. Pass four empty strings
+  before the language model for a text-only session.
+- Use one placeholder per supplied file. Choose `max_context_len` large enough
+  for the chat template, text, expanded media tokens and generated answer.
+- The default image tags are `<|vision_start|>`, `<|vision_end|>` and `<|image_pad|>`.
+  The default audio tags are `<|audio>`, `<audio|>` and `<|audio|>`.
+  Quote custom tags so the shell passes them unchanged.
+- To save encoder outputs separately, run `./imgenc models/qwen2-vl-vision_rk3588.rknn demo.jpg 3`
+  or `./audioenc models/gemma-4-E2B-it-audio_rk3588.rknn demo.wav 3`.
+  These tools write `img_vec.bin` and `audio_vec.bin` respectively.
+  The interactive demo computes its embeddings in memory.
+
+## Other Qwen models
+
+Use [export_vision.py](export/export_vision.py) and pass the same
+`--model_name` to [export_vision_rknn.py](export/export_vision_rknn.py).
+Use the corresponding `--model_type` for calibration.
+
+| Model | Vision `--model_name` | Calibration `--model_type` | Example size |
+| --- | --- | --- | --- |
+| Qwen2.5-VL-3B | `qwen2_5-vl-3b` | `qwen2.5vl` | 448 × 448 |
+| Qwen3-VL | `qwen3-vl` | `qwen3vl` | 448 × 448 |
+| Qwen3.5 | `qwen3.5` | `qwen3.5` | 448 × 448 |
+
+For Qwen3.5-0.8B, run these commands on the host and copy both outputs to
+the board's `models/` directory.
+
+```bash
+MODEL=/path/to/Qwen3.5-0.8B
+python export/export_vision.py --path "$MODEL" --model_name qwen3.5 --height 448 --width 448
+python export/export_vision_rknn.py --path onnx/qwen3.5_vision.onnx \
+    --model_name qwen3.5 --height 448 --width 448 --target-platform rk3588
+python data/make_input_embeds_for_quantize.py --path "$MODEL" --model_type qwen3.5
+python export/export_rkllm.py --path "$MODEL" --target-platform rk3588 \
+    --num_npu_core 3 --savepath rkllm/qwen35.rkllm
+```
+
+### Supply external position IDs
+
+The runtime generates position IDs by default. To try the explicit MRoPE
+example, use Qwen3.5-0.8B with its default chat template, thinking disabled
+and the default media tags. Append `--qwen35-mrope` after the platform
+and select question `1`.
+
+```sh
+./demo demo.jpg models/qwen3.5_vision_rk3588.rknn "" "" \
+    models/qwen35.rkllm 128 4096 3 rk3588 --qwen35-mrope
+```
+
+Only the exact prompt `<image>What is in the image?` uses external positions.
+Other prompts use automatic positions. For this template, four tokens precede
+the image placeholder and sixteen follow it. A 448 × 448 image expands to
+196 tokens. The input therefore has 216 positions per axis and
+`RKLLMInput.n_position_ids` is 648, counting all three axes in T, H, W order.
+If you change the model, template or prompt, use automatic positions or
+derive the offsets from the new tokenized input. Supplying external positions
+disables automatic prefix reuse and prevents saving a prompt cache for that request.
+
+## Gemma 4 image and audio
+
+Use [Gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it) with
+Transformers 5.8.0 and ONNX 1.22.0. Export the two encoders on the host.
+
+```bash
+MODEL=/path/to/gemma-4-E2B-it
+python export/export_vision_gemma4.py --model_path "$MODEL" \
+    --export_vision_path onnx/gemma-4-E2B-it-vision.onnx
+python export/export_vision_rknn.py --model_name gemma-4 --target-platform rk3588 \
+    --path onnx/gemma-4-E2B-it-vision.onnx --height 448 --width 448
+python export/export_audio_gemma4.py --model_path "$MODEL" \
+    --export_audio_path onnx/gemma-4-E2B-it-audio.onnx
+python export/export_audio_rknn.py --path onnx/gemma-4-E2B-it-audio.onnx --target-platform rk3588
+```
+
+Copy both `.rknn` files and a matching Gemma language model to `models/`.
+Supply your own audio clip as `demo.wav` in the demo directory. Run the
+following command on the board and enter `<audio>What did the audio say?`
+or `<image><audio>Describe the image and summarize the audio.`
+
+```sh
+./demo demo.jpg models/gemma-4-E2B-it-vision_rk3588.rknn \
+    demo.wav models/gemma-4-E2B-it-audio_rk3588.rknn \
+    models/gemma-4-E2B-it_fp16_rk3588.rkllm 128 4096 3 rk3588 \
+    "<|image>" "<image|>" "<|image|>" "<|audio>" "<audio|>" "<|audio|>"
+```
+
+## Additional vision encoders
+
+The generic vision exporter also accepts `minicpm-v-2_6`, `smolvlm`,
+`internvl3-1b` and `deepseekocr`. Use the matching model's media tags.
+For DeepSeek-OCR, use ONNX 1.18.0 and set `antialias=False` in the
+`F.interpolate` calls in the model's `deepencoder.py`. For language model
+conversion, use [modeling_deepseekv2.py](export/modeling_deepseekv2.py)
+in a working copy of the model directory. The image tags are `"" "" "<｜▁pad▁｜>"`.
+
+```bash
+python export/export_vision.py --path /path/to/DeepSeek-OCR \
+    --model_name deepseekocr --height 448 --width 448
+python export/export_vision_rknn.py --path onnx/deepseekocr_vision.onnx \
+    --model_name deepseekocr --height 448 --width 448 --target-platform rk3588
 ```

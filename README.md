@@ -3,7 +3,7 @@
   RKLLM software stack can help users to quickly deploy AI models to Rockchip chips. The overall framework is as follows:
     <center class="half">
         <div style="background-color:#ffffff;">
-        <img src="res/framework.jpg" title="RKLLM"/>
+        <img src="./res/framework.jpg" title="RKLLM"/>
     </center>
 
   In order to use RKNPU, users need to first run the RKLLM-Toolkit tool on the computer, convert the trained model into an RKLLM format model, and then inference on the development board using the RKLLM C API.
@@ -44,6 +44,10 @@
 - [x] [DeepSeekOCR](https://huggingface.co/deepseek-ai/DeepSeek-OCR)
 
 # Quickstart
+
+> **Upgrading from v1.x**
+>
+> RKLLM Runtime v2.0.0 cannot load `.rkllm` files created with RKLLM-Toolkit v1.x. Reconvert the original models with RKLLM-Toolkit v2.0.0 and rebuild your C/C++ applications with the updated `rkllm.h` and `librkllmrt.so`.
 
 The easiest way to try it yourself is to download our multimodal vision model example, this demo runs entirely on your local device using **RKNN** (for vision) and **RKLLM** (for language). you can use your own images and ask questions about them. with **RKLLM**, all processing happens locally on your device-your data never leaves it.
 
@@ -101,14 +105,14 @@ Usage: ./demo image_path img_encoder_model_path audio_path aud_encoder_model_pat
 
 # Model Performance
 
-1.  [Benchmark](https://github.com/airockchip/rknn-llm/tree/main/benchmark.md) results of common LLMs.
+1.  [Benchmark](./benchmark.md) results of common LLMs.
 
 # **Performance Testing Methods**
 
-1. Run the frequency-setting script from the `scripts` directory on the target platform.
+1. Run the frequency-setting script for your platform ([RK3588](./scripts/fix_freq_rk3588.sh), [RK3576](./scripts/fix_freq_rk3576.sh), [RK3562](./scripts/fix_freq_rk3562.sh), or [RV1126B](./scripts/fix_freq_rv1126b.sh)).
 2. Execute `export RKLLM_LOG_LEVEL=1` on the device to log model inference performance and memory usage.
-3. Use the `eval_perf_watch_cpu.sh` script to measure CPU utilization.
-4. Use the `eval_perf_watch_npu.sh` script to measure NPU utilization.
+3. Use [`eval_perf_watch_cpu.sh`](./scripts/eval_perf_watch_cpu.sh) to measure CPU utilization.
+4. Use [`eval_perf_watch_npu.sh`](./scripts/eval_perf_watch_npu.sh) to measure NPU utilization.
 
 # Download
 
@@ -117,9 +121,9 @@ Usage: ./demo image_path img_encoder_model_path audio_path aud_encoder_model_pat
 
 # Examples
 
-1. Multimodal deployment demo:   [multimodal_model_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/multimodal_model_demo)
-2. API usage demo:  [rkllm_api_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/rkllm_api_demo)
-3. API server demo:  [rkllm_server_demo](https://github.com/airockchip/rknn-llm/tree/main/examples/rkllm_server_demo)
+1. [Multimodal deployment demo](./examples/multimodal_model_demo/README.md)
+2. [API usage demo](./examples/rkllm_api_demo/README.md)
+3. [API server demo](./examples/rkllm_server_demo/README.md)
 
 # Note
 
@@ -135,8 +139,8 @@ Usage: ./demo image_path img_encoder_model_path audio_path aud_encoder_model_pat
 export BUILD_CUDA_EXT=0
 ```
 - On some platforms, you may encounter an error indicating that **libomp.so** cannot be found. To resolve this, locate the library in the corresponding cross-compilation toolchain and place it in the board's lib directory, at the same level as librkllmrt.so.
-- RWKV model conversion only supports Python 3.12. Please use `requirements_rwkv7.txt` to set up the pip environment.
-- Latest version: [ <u>v1.3.1](https://github.com/airockchip/rknn-llm/releases/tag/release-v1.3.1)</u>
+- RWKV model conversion only supports Python 3.12. Please use [`requirements_rwkv7.txt`](./rkllm-toolkit/packages/requirements_rwkv7.txt) to set up the pip environment.
+- This repository contains RKLLM SDK [v2.0.0](#v200). See the [release notes](./CHANGELOG.md) for details on each version.
 
 # RKNN Toolkit2
 
@@ -146,12 +150,18 @@ https://github.com/airockchip/rknn-toolkit2
 
 # CHANGELOG
 
-## v1.3.1
+## v2.0.0
 
-- Added support for LFM2.5-VL-450M and Spark-X2.5 models.
-- Added multimodal audio input interface and Gemma4 audio inference demo.
-- Added linear attention cache reuse strategy.
-- Fixed the parsing of UINT32-type EOS token IDs.
-- Fixed Use-After-Free issue caused by multi-instance initialization failure.
+1. Added support for W4A8 and W4A16 quantization on RK3588.
+2. Improved W8A8 quantization accuracy.
+3. Optimized matrix multiplication and attention on the NPU to improve model inference performance.
+4. Removed the context length limit imposed during model conversion. You can now set the context length with `max_context_len` when initializing RKLLM Runtime.
+5. Added a C++ RKLLM Server demo with an OpenAI-compatible API, streaming prefill, and System One inference.
+6. Added the option to export models without the `lm_head` layer.
+7. Added support for externally supplied position IDs.
+8. Improved caching for linear attention models by enabling checkpoint-based prefix reuse.
+9. Reduced peak GPU memory usage in the built-in quantization algorithms. Use `calib_batch_size` to process calibration samples in batches.
+10. Added support for mixed-precision quantization on RK3588, combining W8A8 with either W4A8 or W4A16.
+11. Added `enabled_cpus_order` to customize the order in which CPU cores are assigned to worker threads.
 
-for older version, please refer [CHANGELOG](CHANGELOG.md)
+For earlier versions, see the [changelog](./CHANGELOG.md).

@@ -1,52 +1,38 @@
-import os
-from rkllm.api import RKLLM
-from datasets import load_dataset
-from transformers import  AutoTokenizer
-from tqdm import tqdm
-import torch
-from torch import nn
 import argparse
+from pathlib import Path
 
-argparse = argparse.ArgumentParser()
-argparse.add_argument('--path', type=str, default='Qwen/Qwen2-VL-2B-Instruct', help='model path', required=False)
-argparse.add_argument('--target-platform', type=str, default='rk3588', help='target platform', required=False)
-argparse.add_argument('--num_npu_core', type=int, default=3, help='npu core num', required=False)
-argparse.add_argument('--quantized_dtype', type=str, default='w8a8', help='quantized dtype', required=False)
-argparse.add_argument('--device', type=str, default='cpu', help='device', required=False)
-argparse.add_argument('--savepath', type=str, default='qwen2_vl_2b_instruct.rkllm', help='save path', required=False)
-args = argparse.parse_args()
+from rkllm.api import RKLLM
 
-modelpath = args.path
-target_platform = args.target_platform
-num_npu_core = args.num_npu_core
-quantized_dtype = args.quantized_dtype
+parser = argparse.ArgumentParser(description="Export the language model of a multimodal model.")
+parser.add_argument('--path', default='Qwen/Qwen2-VL-2B-Instruct', help='Hugging Face model directory')
+parser.add_argument('--target-platform', default='rk3588')
+parser.add_argument('--num_npu_core', type=int, default=3)
+parser.add_argument('--quantized_dtype', default='w8a8')
+parser.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
+parser.add_argument('--dataset', type=Path, default=Path('data/llm_inputs.json'),
+                    help='Calibration manifest from data/make_input_embeds_for_quantize.py')
+parser.add_argument('--savepath', type=Path, help='Output .rkllm file')
+args = parser.parse_args()
 
-savepath = os.path.join("./rkllm", os.path.basename(modelpath).lower() + "_" + quantized_dtype + "_"  + target_platform + ".rkllm")
-os.makedirs(os.path.dirname(savepath), exist_ok=True)
+if not args.dataset.is_file():
+    parser.error(f"Missing {args.dataset}. Run data/make_input_embeds_for_quantize.py first.")
+
+savepath = args.savepath
+if savepath is None:
+    name = Path(args.path).name.lower()
+    savepath = Path('rkllm') / f"{name}_{args.quantized_dtype}_{args.target_platform}.rkllm"
+savepath.parent.mkdir(parents=True, exist_ok=True)
 
 llm = RKLLM()
-# Load model
-# Use 'export CUDA_VISIBLE_DEVICES=2' to specify GPU device
-ret = llm.load_huggingface(model=modelpath, device=args.device)
+if llm.load_huggingface(model=args.path, device=args.device) != 0:
+    raise SystemExit('Failed to load the model.')
+
+ret = llm.build(do_quantization=True, optimization_level=1, quantized_dtype=args.quantized_dtype,
+                quantized_algorithm='normal', target_platform=args.target_platform,
+                num_npu_core=args.num_npu_core, dataset=str(args.dataset))
 if ret != 0:
-    print('Load model failed!')
-    exit(ret)
+    raise SystemExit('Failed to build the model.')
 
-# Build model
-dataset = 'data/inputs.json'
-
-qparams = None
-ret = llm.build(do_quantization=True, optimization_level=1, quantized_dtype=quantized_dtype,
-                quantized_algorithm='normal', target_platform=target_platform, num_npu_core=num_npu_core, extra_qparams=qparams, dataset=dataset)
-
-if ret != 0:
-    print('Build model failed!')
-    exit(ret)
-
-# # Export rkllm model
-ret = llm.export_rkllm(savepath)
-if ret != 0:
-    print('Export model failed!')
-    exit(ret)
-
-
+if llm.export_rkllm(str(savepath)) != 0:
+    raise SystemExit('Failed to export the model.')
+print(f"Saved {savepath}")

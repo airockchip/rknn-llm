@@ -84,86 +84,32 @@ class minicpm_v_2_6_vision(torch.nn.Module):
         x = x @ self.resampler.proj
         return x
 
-class qwen2_5_vl_3b_vision(torch.nn.Module):
-    def __init__(self, vlm, batch_size):
-        super(qwen2_5_vl_3b_vision, self).__init__()
-        self.merge_size = 2
-        self.temporal_patch_size = 2
-        self.patch_size = 14
-        self.channel = 3
-        self.vpm = vlm.visual
-        self.batch_size = batch_size
+class QwenVision(torch.nn.Module):
+    """Pack frames in patch order and export only projected LLM inputs."""
 
-    def forward(self, pixel_value, grid_thw):
-        if self.batch_size == 1:
-            patches = pixel_value.repeat(self.temporal_patch_size, 1, 1, 1)
-        elif self.batch_size % self.temporal_patch_size == 1:
-            repeat_image = pixel_value[-1:, ...].repeat(2, 1, 1, 1)
-            patches = torch.cat((pixel_value, repeat_image), dim=0)
-        else:
-            patches = pixel_value
-        grid_t, grid_h, grid_w = grid_thw[0][0], grid_thw[0][1], grid_thw[0][2]
-        patches = patches.reshape(grid_t, self.temporal_patch_size, self.channel, 
-                                  grid_h//self.merge_size, self.merge_size, self.patch_size, grid_w//self.merge_size, self.merge_size, self.patch_size)
+    def __init__(self, vlm, batch_size, patch_size):
+        super().__init__()
+        self.vpm = getattr(vlm, "model", vlm).visual
+        self.patch_size = patch_size
+        self.pad_last_frame = batch_size % 2 != 0
+
+    def forward(self, pixel, grid_thw):
+        if self.pad_last_frame:
+            pixel = torch.cat((pixel, pixel[-1:]), dim=0)
+        t, h, w = grid_thw[0].unbind()
+        p = self.patch_size
+        patches = pixel.reshape(t, 2, 3, h // 2, 2, p, w // 2, 2, p)
         patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
-        flatten_patches = patches.reshape(grid_t * grid_h * grid_w, self.channel * self.temporal_patch_size * self.patch_size * self.patch_size)
-        
-        return self.vpm(flatten_patches, grid_thw)
+        output = self.vpm(patches.reshape(t * h * w, 3 * 2 * p * p), grid_thw=grid_thw)
+        # Transformers 5 also returns unprojected hidden states. Only the
+        # projected embeddings and optional DeepStack features go to RKLLM.
+        if hasattr(output, "pooler_output"):
+            features = getattr(output, "deepstack_features", None)
+            if features:
+                return (output.pooler_output, *features)
+            return output.pooler_output
+        return output
 
-class qwen3_vl_vision(torch.nn.Module):
-    def __init__(self, vlm, batch_size):
-        super(qwen3_vl_vision, self).__init__()
-        self.merge_size = 2
-        self.temporal_patch_size = 2
-        self.patch_size = 16
-        self.channel = 3
-        self.vpm = vlm.visual
-        self.batch_size = batch_size
-
-    def forward(self, pixel_value, grid_thw):
-        if self.batch_size == 1:
-            patches = pixel_value.repeat(self.temporal_patch_size, 1, 1, 1)
-        elif self.batch_size % self.temporal_patch_size == 1:
-            repeat_image = pixel_value[-1:, ...].repeat(2, 1, 1, 1)
-            patches = torch.cat((pixel_value, repeat_image), dim=0)
-        else:
-            patches = pixel_value
-        grid_t, grid_h, grid_w = grid_thw[0][0], grid_thw[0][1], grid_thw[0][2]
-        patches = patches.reshape(grid_t, self.temporal_patch_size, self.channel, 
-                                  grid_h//self.merge_size, self.merge_size, self.patch_size, grid_w//self.merge_size, self.merge_size, self.patch_size)
-        patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
-        flatten_patches = patches.reshape(grid_t * grid_h * grid_w, self.channel * self.temporal_patch_size * self.patch_size * self.patch_size)
-        
-        return self.vpm(flatten_patches, grid_thw)
-
-class qwen3_5_vl_vision(torch.nn.Module):
-    def __init__(self, vlm, batch_size):
-        super(qwen3_5_vl_vision, self).__init__()
-        self.merge_size = 2
-        self.temporal_patch_size = 2
-        self.patch_size = 16
-        self.channel = 3
-        self.vpm = vlm.visual
-        self.batch_size = batch_size
-
-    def forward(self, pixel_value, grid_thw):
-        if self.batch_size == 1:
-            patches = pixel_value.repeat(self.temporal_patch_size, 1, 1, 1)
-        elif self.batch_size % self.temporal_patch_size == 1:
-            repeat_image = pixel_value[-1:, ...].repeat(2, 1, 1, 1)
-            patches = torch.cat((pixel_value, repeat_image), dim=0)
-        else:
-            patches = pixel_value
-        grid_t, grid_h, grid_w = grid_thw[0][0], grid_thw[0][1], grid_thw[0][2]
-        patches = patches.reshape(grid_t, self.temporal_patch_size, self.channel, 
-                                  grid_h//self.merge_size, self.merge_size, self.patch_size, grid_w//self.merge_size, self.merge_size, self.patch_size)
-        patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
-        flatten_patches = patches.reshape(grid_t * grid_h * grid_w, self.channel * self.temporal_patch_size * self.patch_size * self.patch_size)
-        vision_output = self.vpm(flatten_patches, grid_thw)
-        image_embeds = vision_output.pooler_output
-        split_sizes = (grid_thw.prod(-1) // self.merge_size**2).tolist()
-        image_embeds = torch.split(image_embeds, split_sizes)
-        return image_embeds
 
 class smolvlm_vision(torch.nn.Module):
     def __init__(self, vlm):
@@ -250,44 +196,24 @@ if __name__ == "__main__":
                     savepath,
                     input_names=['pixel'],
                     opset_version=15)
-    elif model_name == 'qwen2_5-vl-3b':
-        from transformers import Qwen2_5_VLForConditionalGeneration
-        model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            path,
-            dtype=torch.float32, # 注意此处的数据类型，由于 rknn 目前仅支持 float32 ，因此需要指定；若是在加载权重时限制了数据类型，需要自行修改config.json中的 "use_flash_attn" 参数为 false
-            low_cpu_mem_usage=True, _attn_implementation="eager",
-            trust_remote_code=True).eval().to(device_type)
-        pixel_values = torch.randn(args.batch_size, 3, args.height, args.width, device=model.device, dtype=torch.float32)
-        grid_thw = torch.tensor([[args.batch_size // 2 if args.batch_size% 2 == 0 else args.batch_size // 2 + 1, args.height//14, args.width//14]], dtype=torch.int64)
-        model.eval()
-        model = qwen2_5_vl_3b_vision(model, args.batch_size)
-        out = model(pixel_values, grid_thw)
-        print("Output shape:", out.shape)
-        torch.onnx.export(model, 
-                    (pixel_values, grid_thw), 
-                    savepath,
-                    input_names=['pixel', 'grid_thw'],
-                    dynamic_axes={'pixel': {2: 'height', 3: 'width'}},
-                    opset_version=15)
-    elif model_name == 'qwen3-vl':
-        from transformers import Qwen3VLForConditionalGeneration
-        model = Qwen3VLForConditionalGeneration.from_pretrained(
-            path,
-            dtype=torch.float32, # 注意此处的数据类型，由于 rknn 目前仅支持 float32 ，因此需要指定；若是在加载权重时限制了数据类型，需要自行修改config.json中的 "use_flash_attn" 参数为 false
-            low_cpu_mem_usage=True, _attn_implementation="eager",
-            trust_remote_code=True).eval().to(device_type)
-        pixel_values = torch.randn(args.batch_size, 3, args.height, args.width, device=model.device, dtype=torch.float32)
-        grid_thw = torch.tensor([[args.batch_size // 2 if args.batch_size% 2 == 0 else args.batch_size // 2 + 1, args.height//16, args.width//16]], dtype=torch.int64)
-        model.eval()
-        model = qwen3_vl_vision(model, args.batch_size)
-        out = model(pixel_values, grid_thw)
-        print("Output shape:", out[0].shape)
-        torch.onnx.export(model, 
-                    (pixel_values, grid_thw), 
-                    savepath,
-                    input_names=['pixel', 'grid_thw'],
-                    dynamic_axes={'pixel': {2: 'height', 3: 'width'}},
-                    opset_version=15)
+    elif model_name in ('qwen2_5-vl-3b', 'qwen3-vl', 'qwen3.5'):
+        from transformers import Qwen2_5_VLForConditionalGeneration, Qwen3VLForConditionalGeneration
+        model_class, patch = {
+            'qwen2_5-vl-3b': (Qwen2_5_VLForConditionalGeneration, 14),
+            'qwen3-vl': (Qwen3VLForConditionalGeneration, 16),
+            'qwen3.5': (AutoModel, 16),
+        }[model_name]
+        if min(args.batch_size, args.height, args.width) <= 0 or args.height % (2 * patch) or args.width % (2 * patch):
+            argparse.error(f"Use a positive batch size and image dimensions divisible by {2 * patch}.")
+        vlm = model_class.from_pretrained(path, dtype=torch.float32, attn_implementation="eager")
+        model = QwenVision(vlm, args.batch_size, patch).eval().to(device_type)
+        del vlm
+        pixel_values = torch.randn(args.batch_size, 3, args.height, args.width, device=device_type)
+        grid_thw = torch.tensor([[(args.batch_size + 1) // 2, args.height // patch, args.width // patch]],
+                                dtype=torch.int64, device=device_type)
+        torch.onnx.export(model, (pixel_values, grid_thw), savepath,
+                          input_names=['pixel', 'grid_thw'],
+                          dynamic_axes={'pixel': {2: 'height', 3: 'width'}}, opset_version=15)
     elif model_name == 'smolvlm':
         from transformers import SmolVLMForConditionalGeneration
         model = SmolVLMForConditionalGeneration.from_pretrained(
@@ -327,25 +253,6 @@ if __name__ == "__main__":
         model = deepseekocr_vision(model.model)
         model = model.to(torch.float32).eval()
         torch.onnx.export(model, pixel_values, savepath, input_names=['pixel'], opset_version=18)
-    elif model_name == 'qwen3.5':
-        from transformers import AutoModel
-        model = AutoModel.from_pretrained(
-            path,
-            dtype=torch.float32, # 注意此处的数据类型，由于 rknn 目前仅支持 float32 ，因此需要指定；若是在加载权重时限制了数据类型，需要自行修改config.json中的 "use_flash_attn" 参数为 false
-            low_cpu_mem_usage=True, _attn_implementation="eager",
-            trust_remote_code=True).eval().to(device_type)
-        pixel_values = torch.randn(args.batch_size, 3, args.height, args.width, device=model.device, dtype=torch.float32)
-        grid_thw = torch.tensor([[args.batch_size // 2 if args.batch_size% 2 == 0 else args.batch_size // 2 + 1, args.height//16, args.width//16]], dtype=torch.int64)
-        model.eval()
-        model = qwen3_5_vl_vision(model, args.batch_size)
-        out = model(pixel_values, grid_thw)
-        print("Output shape:", out[0].shape)
-        torch.onnx.export(model, 
-                    (pixel_values, grid_thw), 
-                    savepath,
-                    input_names=['pixel', 'grid_thw'],
-                    dynamic_axes={'pixel': {2: 'height', 3: 'width'}},
-                    opset_version=15)
     else:
         raise ValueError(f"Unsupported model name: {model_name}")
         exit(1)

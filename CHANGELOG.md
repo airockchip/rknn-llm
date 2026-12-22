@@ -1,4 +1,19 @@
 # CHANGELOG
+
+## v2.0.0
+
+1. Added support for W4A8 and W4A16 quantization on RK3588.
+2. Improved W8A8 quantization accuracy.
+3. Optimized matrix multiplication and attention on the NPU to improve model inference performance.
+4. Removed the context length limit imposed during model conversion. You can now set the context length with `max_context_len` when initializing RKLLM Runtime.
+5. Added a C++ RKLLM Server demo with an OpenAI-compatible API, streaming prefill, and System One inference.
+6. Added the option to export models without the `lm_head` layer.
+7. Added support for externally supplied position IDs.
+8. Improved caching for linear attention models by enabling checkpoint-based prefix reuse.
+9. Reduced peak GPU memory usage in the built-in quantization algorithms. Use `calib_batch_size` to process calibration samples in batches.
+10. Added support for mixed-precision quantization on RK3588, combining W8A8 with either W4A8 or W4A16.
+11. Added `enabled_cpus_order` to customize the order in which CPU cores are assigned to worker threads.
+
 ## v1.3.1
 
 - Added support for LFM2.5-VL-450M and Spark-X2.5 models.

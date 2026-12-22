@@ -135,7 +135,7 @@ int main(int argc, char** argv)
     int n_audio_tokens = rknn_audio_ctx.model_audio_token;
     int embed_size     = rknn_audio_ctx.model_embed_size;
     int n_output       = rknn_audio_ctx.io_num.n_output;
-    int audio_vec_len  = n_audio_tokens * embed_size * n_output;
+    const size_t audio_vec_len = size_t(n_audio_tokens) * embed_size * n_output;
     float* audio_vec = (float*)malloc(audio_vec_len * sizeof(float));
     if (!audio_vec) {
         printf("malloc audio_vec fail!\n");
@@ -153,6 +153,10 @@ int main(int argc, char** argv)
     ret = run_audioenc(&rknn_audio_ctx, padded_feature_fp16.data(), padded_mask_fp16.data(), audio_vec);
     if (ret != 0) {
         printf("run_audioenc fail! ret=%d\n", ret);
+        free(audio_vec);
+        free(audio.data);
+        release_audioenc(&rknn_audio_ctx);
+        return 1;
     }
     std::chrono::high_resolution_clock::time_point t_every_end_us = std::chrono::high_resolution_clock::now();
     auto encoder_time = std::chrono::duration_cast<std::chrono::microseconds>(t_every_end_us - t_every_begin_us);
@@ -171,5 +175,9 @@ int main(int argc, char** argv)
         printf("release_audioenc fail! ret=%d\n", ret);
     }
 
-    return 0;
+    if (!file) {
+        std::cerr << "Failed to write audio_vec.bin\n";
+        return 1;
+    }
+    return ret == 0 ? 0 : 1;
 }

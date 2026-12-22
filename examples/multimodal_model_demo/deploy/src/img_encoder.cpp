@@ -19,6 +19,7 @@
 #include <iostream>
 #include <fstream>
 #include <chrono>
+#include <vector>
 #include <opencv2/opencv.hpp>
 #include "image_enc.h"
 
@@ -54,7 +55,7 @@ int main(int argc, char** argv)
                 << "  " << argv[0]
                 << " <model_path> <image_path> <core_num>\n\n"
                 << "Arguments:\n"
-                << "  model_path       Path to the model file (e.g., ./internvl3-1b.rkllm)\n"
+                << "  model_path       Path to the RKNN vision encoder (.rknn)\n"
                 << "  image_path       Path to the input image (e.g., ./demo.jpg)\n"
                 << "  core_num         Number of NPU cores to use (e.g., 1/2/3)\n";
         return -1;
@@ -82,24 +83,33 @@ int main(int argc, char** argv)
 
     // The image is read in BGR format
     cv::Mat img = cv::imread(image_path);
+    if (img.empty()) {
+        std::cerr << "Cannot read image " << image_path << "\n";
+        release_imgenc(&rknn_app_ctx);
+        return 1;
+    }
     cv::cvtColor(img, img, cv::COLOR_BGR2RGB);
 
     // Expand the image into a square and fill it with the specified background color (According the modeling_minicpmv.py)
     cv::Scalar background_color(127.5, 127.5, 127.5);
     cv::Mat square_img = expand2square(img, background_color);
 
-    // Resize the image to 448x448
+    // Resize to the input resolution of the selected encoder.
     cv::Mat resized_img;
     cv::Size new_size(rknn_app_ctx.model_width, rknn_app_ctx.model_height);
     cv::resize(square_img, resized_img, new_size, 0, 0, cv::INTER_LINEAR);
 
     std::chrono::high_resolution_clock::time_point t_every_begin_us;
     std::chrono::high_resolution_clock::time_point t_every_end_us;
-    float img_vec[rknn_app_ctx.model_image_token * rknn_app_ctx.model_embed_size * rknn_app_ctx.io_num.n_output];
+    // Multi-output vision encoders can produce more data than fits on the stack.
+    std::vector<float> img_vec(size_t(rknn_app_ctx.model_image_token) *
+                               rknn_app_ctx.model_embed_size * rknn_app_ctx.io_num.n_output);
     t_every_begin_us = std::chrono::high_resolution_clock::now();
-    ret = run_imgenc(&rknn_app_ctx, resized_img.data, img_vec);
+    ret = run_imgenc(&rknn_app_ctx, resized_img.data, img_vec.data());
     if (ret != 0) {
         printf("run_imgenc fail! ret=%d\n", ret);
+        release_imgenc(&rknn_app_ctx);
+        return 1;
     }
     t_every_end_us = std::chrono::high_resolution_clock::now();
     auto encoder_time = std::chrono::duration_cast<std::chrono::microseconds>(t_every_end_us - t_every_begin_us);
@@ -107,7 +117,7 @@ int main(int argc, char** argv)
     
     // Writes the array img_vec to the file
     std::ofstream file("./img_vec.bin", std::ios::binary);
-    file.write(reinterpret_cast<char*>(img_vec), sizeof(img_vec));
+    file.write(reinterpret_cast<const char*>(img_vec.data()), img_vec.size() * sizeof(float));
     file.close();
 
     ret = release_imgenc(&rknn_app_ctx);
@@ -115,5 +125,9 @@ int main(int argc, char** argv)
         printf("release_imgenc fail! ret=%d\n", ret);
     }
 
-    return 0;
+    if (!file) {
+        std::cerr << "Failed to write img_vec.bin\n";
+        return 1;
+    }
+    return ret == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 #ifndef _RKLLM_H_
 #define _RKLLM_H_
 #include <cstdint>
+#include <cstddef>
 
 #ifdef __cplusplus
 extern "C" {
@@ -87,7 +88,11 @@ typedef struct {
     uint32_t     enabled_cpus_mask;     /**< Bitmask indicating which CPUs to enable for inference. */
     uint8_t      n_batch;               /**< Number of input samples processed concurrently in one forward pass. Set to >1 to enable batched inference. Default is 1. */
     int8_t       use_cross_attn;        /**< Whether to enable cross attention (1 to enable, 0 to disable). */
-    uint8_t      reserved[104];         /**< reserved */
+    /** Optional logical CPU IDs in worker order. All zeros select CPUs in ascending ID order.
+     *  Otherwise list each CPU in enabled_cpus_mask once in the first enabled_cpus_num
+     *  entries and leave the rest zero. Use IDs such as {4, 5, 2, 3}. CPUx constants are mask bits. */
+    uint8_t      enabled_cpus_order[8];
+    uint8_t      reserved[96];          /**< reserved */
 } RKLLMExtendParam;
 
 /**
@@ -193,6 +198,18 @@ typedef struct {
         RKLLMTokenInput token_input;            /**< Token input if input_type is RKLLM_INPUT_TOKEN. */
         RKLLMMultiModalInput multimodal_input;  /**< Multimodal input if input_type is RKLLM_INPUT_MULTIMODAL. */
     };
+    /** Optional nonnegative RoPE positions for the complete input after tokenization,
+     * chat templating and media expansion. NULL with n_position_ids == 0 uses
+     * automatic positions. Normal/NeoX/GLM RoPE uses [n_tokens]; MRoPE (including
+     * interleaved MRoPE) accepts [n_tokens] broadcast to T/H/W, or axis-major
+     * [3][n_tokens]. KV/cache positions are generated separately by the runtime.
+     * Generation continues at max(position_ids) + 1. Initialize RKLLMInput to zero.
+     * rkllm_run_async copies this array before returning.
+     * External positions disable automatic prefix cache reuse/sharing; prompt
+     * caches containing external positions cannot be saved.
+     */
+    const int32_t* position_ids;
+    size_t n_position_ids; /**< Total number of int32_t elements in position_ids. */
 } RKLLMInput;
 
 /**
@@ -205,11 +222,16 @@ typedef struct {
 
 /**
  * @struct RKLLMPromptCacheParam
- * @brief Structure to define parameters for caching prompts.
+ * @brief Save prompt state to a file for later use with rkllm_load_prompt_cache().
+ *
+ * For supported single-sequence linear-attention requests with keep_history = 0,
+ * the file can contain a shorter prefix ending at a prefill boundary. The current
+ * request processes the full prompt. A later request that reuses the prefix
+ * processes the remaining input.
  */
 typedef struct {
-    int save_prompt_cache;          /**< Flag to indicate whether to save the prompt cache (0 = don't save, 1 = save). */
-    const char* prompt_cache_path;  /**< Path to the prompt cache file. */
+    int save_prompt_cache;          /**< Set to 1 to save the prompt cache, or 0 to disable saving. */
+    const char* prompt_cache_path;  /**< Output file path. NULL selects ./prompt_cache.bin. */
 } RKLLMPromptCacheParam;
 
 /**
@@ -246,15 +268,33 @@ typedef struct {
 } RKLLMSamplingParam;
 
 /**
+ * @struct RKLLMCheckpointParam
+ * @brief Reuse a matching prompt prefix on the same handle using in-memory checkpoints.
+ *
+ * Applies to supported single-sequence linear-attention requests with keep_history = 0.
+ * Positions count processed tokens after expanding image, audio and video inputs.
+ * After alignment, the first candidate is checkpoint_start_pos + checkpoint_interval.
+ * Further candidates occur every checkpoint_interval tokens, strictly before the
+ * runtime context limit.
+ */
+typedef struct {
+    int64_t checkpoint_start_pos;   /**< Token offset. Clamped to [0, context length], then rounded down to a multiple of 128. */
+    int64_t checkpoint_interval;    /**< Token interval. Capped at the context length and rounded down to a multiple of 128 (minimum 128). */
+    int64_t max_checkpoint_count;   /**< Maximum checkpoints to keep, capped by available positions. Zero or negative disables checkpointing. */
+    bool checkpoint_tail_overwrite; /**< When all slots are full, set to true to update only the last slot, or false to keep all slots fixed. */
+} RKLLMCheckpointParam;
+
+/**
  * @struct RKLLMInferParam
- * @brief Structure for defining parameters during inference.
+ * @brief Per-request inference parameters. Zero-initialize this structure before setting fields.
  */
 typedef struct {
     RKLLMInferMode mode;                        /**< Inference mode (e.g., generate or get last hidden layer). */
     RKLLMLoraParam* lora_params;                /**< Pointer to Lora adapter parameters. */
-    RKLLMPromptCacheParam* prompt_cache_params; /**< Pointer to prompt cache parameters. */
+    RKLLMPromptCacheParam* prompt_cache_params; /**< Optional file-save settings for this request. */
     RKLLMSamplingParam* sampling_params;        /**< Pointer to sampling parameters. If set, overrides the sampling params from RKLLMParam for this run. */
-    int keep_history;                           /**Flag to determine history retention (1: keep history, 0: discard history).*/
+    RKLLMCheckpointParam* save_checkpoint;      /**< Optional in-memory checkpoint policy. NULL disables checkpoint-based prefix reuse. */
+    int keep_history;                           /**< Set to 1 to continue the conversation, or 0 for an independent request. */
     int32_t max_new_tokens;                     /**< Maximum number of new tokens to generate. It will replace the value set in RKLLMParam during init. Set to <=0 to use the init value. */
 } RKLLMInferParam;
 
@@ -359,7 +399,7 @@ int rkllm_init(LLMHandle* handle, RKLLMParam* param, RKLLMCallback* callback);
 int rkllm_load_lora(LLMHandle handle, RKLLMLoraAdapter* lora_adapter);
 
 /**
- * @brief Loads a prompt cache from a file.
+ * @brief Load a saved prompt prefix for reuse by the next inference request if its input matches.
  * @param handle LLM handle.
  * @param prompt_cache_path Path to the prompt cache file.
  * @return Status code (0 for success, non-zero for failure).

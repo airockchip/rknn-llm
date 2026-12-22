@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <math.h>
+#include "encoder_output.h"
 #include "audio_enc.h"
 
 static void dump_tensor_attr(rknn_tensor_attr* attr)
@@ -25,16 +25,16 @@ int init_audioenc(const char* model_path, rknn_audio_context_t* app_ctx, const i
         return -1;
     }
 
+    app_ctx->rknn_ctx = ctx;
     printf("===the core num is %d===\n", core_num);
     if (core_num == 2) {
-        int ret = rknn_set_core_mask(ctx, RKNN_NPU_CORE_0_1);
+        ret = rknn_set_core_mask(ctx, RKNN_NPU_CORE_0_1);
     } else if (core_num == 3) {
-        int ret = rknn_set_core_mask(ctx, RKNN_NPU_CORE_0_1_2);
-    } else {
-        int ret = rknn_set_core_mask(ctx, RKNN_NPU_CORE_AUTO);
+        ret = rknn_set_core_mask(ctx, RKNN_NPU_CORE_0_1_2);
     }
     if (ret < 0) {
         printf("rknn_set_core_mask fail! ret=%d\n", ret);
+        release_audioenc(app_ctx);
         return -1;
     }
 
@@ -43,19 +43,34 @@ int init_audioenc(const char* model_path, rknn_audio_context_t* app_ctx, const i
     ret = rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
     if (ret != RKNN_SUCC) {
         printf("rknn_query fail! ret=%d\n", ret);
+        release_audioenc(app_ctx);
         return -1;
     }
     printf("model input num: %d, output num: %d\n", io_num.n_input, io_num.n_output);
 
+    if (io_num.n_input != 2 || io_num.n_output == 0) {
+        fprintf(stderr, "Unexpected audio encoder input/output count.\n");
+        release_audioenc(app_ctx);
+        return -1;
+    }
+    app_ctx->io_num = io_num;
+    app_ctx->input_attrs = (rknn_tensor_attr*)calloc(io_num.n_input, sizeof(rknn_tensor_attr));
+    app_ctx->output_attrs = (rknn_tensor_attr*)calloc(io_num.n_output, sizeof(rknn_tensor_attr));
+    if (!app_ctx->input_attrs || !app_ctx->output_attrs) {
+        fprintf(stderr, "Cannot allocate audio encoder tensor attributes.\n");
+        release_audioenc(app_ctx);
+        return -1;
+    }
+
     // Get Model Input Info
     printf("input tensors:\n");
-    rknn_tensor_attr input_attrs[io_num.n_input];
-    memset(input_attrs, 0, sizeof(input_attrs));
-    for (int i = 0; i < io_num.n_input; i++) {
+    rknn_tensor_attr* input_attrs = app_ctx->input_attrs;
+    for (uint32_t i = 0; i < io_num.n_input; i++) {
         input_attrs[i].index = i;
         ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &(input_attrs[i]), sizeof(rknn_tensor_attr));
         if (ret != RKNN_SUCC) {
             printf("rknn_query fail! ret=%d\n", ret);
+            release_audioenc(app_ctx);
             return -1;
         }
         dump_tensor_attr(&(input_attrs[i]));
@@ -63,32 +78,24 @@ int init_audioenc(const char* model_path, rknn_audio_context_t* app_ctx, const i
 
     // Get Model Output Info
     printf("output tensors:\n");
-    rknn_tensor_attr output_attrs[io_num.n_output];
-    memset(output_attrs, 0, sizeof(output_attrs));
-    for (int i = 0; i < io_num.n_output; i++) {
+    rknn_tensor_attr* output_attrs = app_ctx->output_attrs;
+    for (uint32_t i = 0; i < io_num.n_output; i++) {
         output_attrs[i].index = i;
         ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &(output_attrs[i]), sizeof(rknn_tensor_attr));
         if (ret != RKNN_SUCC) {
             printf("rknn_query fail! ret=%d\n", ret);
+            release_audioenc(app_ctx);
             return -1;
         }
         dump_tensor_attr(&(output_attrs[i]));
     }
 
-    // Set to context
-    for (int i = 0; i < 4; i++) {
-        if (output_attrs[0].dims[i] > 1) {
-            app_ctx->model_audio_token = output_attrs[0].dims[i];
-            app_ctx->model_embed_size = output_attrs[0].dims[i + 1];
-            break;
-        }
+    if (!encoder_output_shape(output_attrs, io_num.n_output,
+                              app_ctx->model_audio_token, app_ctx->model_embed_size)) {
+        fprintf(stderr, "Invalid audio encoder output shape.\n");
+        release_audioenc(app_ctx);
+        return -1;
     }
-    app_ctx->rknn_ctx = ctx;
-    app_ctx->io_num = io_num;
-    app_ctx->input_attrs = (rknn_tensor_attr*)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_attrs, input_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
-    app_ctx->output_attrs = (rknn_tensor_attr*)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->output_attrs, output_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
 
     app_ctx->model_max_frames = input_attrs[0].dims[1];
     app_ctx->model_mel_bins   = input_attrs[0].dims[2];
@@ -109,8 +116,9 @@ int release_audioenc(rknn_audio_context_t* app_ctx)
         app_ctx->output_attrs = NULL;
     }
     if (app_ctx->rknn_ctx != 0) {
-        rknn_destroy(app_ctx->rknn_ctx);
+        int ret = rknn_destroy(app_ctx->rknn_ctx);
         app_ctx->rknn_ctx = 0;
+        return ret;
     }
     return 0;
 }
@@ -119,10 +127,8 @@ int run_audioenc(rknn_audio_context_t* app_ctx, void* feature_data, void* mask_d
 {
     int ret;
     rknn_input inputs[2];
-    rknn_output outputs[app_ctx->io_num.n_output];
 
     memset(inputs, 0, sizeof(inputs));
-    memset(outputs, 0, sizeof(outputs));
 
     // Set Input 0: features [1, max_frames, mel_bins]
     inputs[0].index = 0;
@@ -151,32 +157,6 @@ int run_audioenc(rknn_audio_context_t* app_ctx, void* feature_data, void* mask_d
         return -1;
     }
 
-    // Get Output
-    for (int j = 0; j < app_ctx->io_num.n_output; j++) {
-        outputs[j].want_float = 1;
-    }
-    ret = rknn_outputs_get(app_ctx->rknn_ctx, app_ctx->io_num.n_output, outputs, NULL);
-    if (ret < 0) {
-        printf("rknn_outputs_get fail! ret=%d\n", ret);
-        goto out;
-    }
-
-    // Post Process
-    if (app_ctx->io_num.n_output == 1) {
-        memcpy(out_result, outputs[0].buf, outputs[0].size);
-    } else {
-        // concat deepstacks and input_embed
-        for (int i = 0; i < app_ctx->model_audio_token; i++) {
-            for (int j = 0; j < app_ctx->io_num.n_output; j++) {
-                memcpy(out_result + i * app_ctx->io_num.n_output * app_ctx->model_embed_size + j * app_ctx->model_embed_size, (float*)(outputs[j].buf) + i * app_ctx->model_embed_size, sizeof(float) * app_ctx->model_embed_size);
-            }
-        }
-    }
-
-    // Remeber to release rknn output
-    rknn_outputs_release(app_ctx->rknn_ctx, app_ctx->io_num.n_output, outputs);
-
-out:
-
-    return ret;
+    return read_encoder_outputs(app_ctx->rknn_ctx, app_ctx->io_num.n_output,
+                                app_ctx->model_audio_token, app_ctx->model_embed_size, out_result);
 }

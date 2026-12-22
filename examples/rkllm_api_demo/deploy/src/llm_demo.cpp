@@ -45,34 +45,37 @@ int callback(RKLLMResult *result, void *userdata, LLMCallState state)
     {
         printf("\n");
     } else if (state == RKLLM_RUN_ERROR) {
-        printf("\\run error\n");
-    } else if (state == RKLLM_RUN_NORMAL) {
+        fprintf(stderr, "Inference callback reported an error.\n");
+    } else if (state == RKLLM_RUN_NORMAL && result != nullptr) {
         /* ================================================================================================================
         若使用GET_LAST_HIDDEN_LAYER功能,callback接口会回传内存指针:last_hidden_layer,token数量:num_tokens与隐藏层大小:embd_size
         通过这三个参数可以取得last_hidden_layer中的数据
         注:需要在当前callback中获取,若未及时获取,下一次callback会将该指针释放
         ===============================================================================================================*/
-        if (result->last_hidden_layer.embd_size != 0 && result->last_hidden_layer.num_tokens != 0) {
-            int data_size = result->last_hidden_layer.embd_size * result->last_hidden_layer.num_tokens * sizeof(float);
-            printf("\ndata_size:%d",data_size);
+        if (result->last_hidden_layer.hidden_states && result->last_hidden_layer.embd_size > 0 &&
+            result->last_hidden_layer.num_tokens > 0) {
+            size_t data_size = size_t(result->last_hidden_layer.embd_size) * result->last_hidden_layer.num_tokens * sizeof(float);
+            printf("\ndata_size:%zu\n", data_size);
             std::ofstream outFile("last_hidden_layer.bin", std::ios::binary);
             if (outFile.is_open()) {
                 outFile.write(reinterpret_cast<const char*>(result->last_hidden_layer.hidden_states), data_size);
                 outFile.close();
-                std::cout << "Data saved to output.bin successfully!" << std::endl;
+                std::cout << "Data saved to last_hidden_layer.bin" << std::endl;
             } else {
                 std::cerr << "Failed to open the file for writing!" << std::endl;
             }
         }
-        printf("%s", result->text);
+        if (result->text) {
+            printf("%s", result->text);
+        }
     }
     return 0;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
-        std::cerr << "Usage: " << argv[0] << " model_path max_new_tokens max_context_len\n";
+    if (argc < 4 || argc > 5 || (argc == 5 && strcmp(argv[4], "--checkpoint") != 0)) {
+        std::cerr << "Usage: " << argv[0] << " model_path max_new_tokens max_context_len [--checkpoint]\n";
         return 1;
     }
 
@@ -163,17 +166,35 @@ int main(int argc, char **argv)
     // 0 means no history is retained, each query is independent
     rkllm_infer_params.keep_history = 0;
 
+    // 3. Reuse a prefix across independent requests on one handle for supported
+    // linear-attention models. Keep the policy alive until the last run returns.
+    RKLLMCheckpointParam checkpoint = {};
+    if (argc == 5) {
+        checkpoint.checkpoint_start_pos = 0;
+        checkpoint.checkpoint_interval = 128; // First candidate at token 128.
+        checkpoint.max_checkpoint_count = 2;
+        checkpoint.checkpoint_tail_overwrite = true; // Keep the first slot fixed.
+        rkllm_infer_params.save_checkpoint = &checkpoint;
+    }
+
     //The model has a built-in chat template by default, which defines how prompts are formatted  
     //for conversation. Users can modify this template using this function to customize the  
     //system prompt, prefix, and postfix according to their needs.  
     // rkllm_set_chat_template(llmHandle, "", "<｜User｜>", "<｜Assistant｜>");
     
+    int exit_code = 0;
     while (true)
     {
         std::string input_str;
         printf("\n");
         printf("user: ");
-        std::getline(std::cin, input_str);
+        if (!std::getline(std::cin, input_str)) {
+            if (!std::cin.eof()) {
+                std::cerr << "Failed to read input.\n";
+                exit_code = 1;
+            }
+            break;
+        }
         if (input_str == "exit")
         {
             break;
@@ -183,7 +204,8 @@ int main(int argc, char **argv)
             ret = rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
             if (ret != 0)
             {
-                printf("clear kv cache failed!\n");
+                std::cerr << "rkllm_clear_kv_cache failed (" << ret << ")\n";
+                exit_code = 1;
             }
             continue;
         }
@@ -201,9 +223,13 @@ int main(int argc, char **argv)
         printf("robot: ");
 
         // 若要使用普通推理功能,则配置rkllm_infer_mode为RKLLM_INFER_GENERATE或不配置参数
-        rkllm_run(llmHandle, &rkllm_input, &rkllm_infer_params, NULL);
+        ret = rkllm_run(llmHandle, &rkllm_input, &rkllm_infer_params, nullptr);
+        if (ret != 0) {
+            std::cerr << "rkllm_run failed (" << ret << ")\n";
+            exit_code = 1;
+        }
     }
     rkllm_destroy(llmHandle);
 
-    return 0;
+    return exit_code;
 }

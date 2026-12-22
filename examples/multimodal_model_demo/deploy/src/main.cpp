@@ -16,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <iostream>
+#include <vector>
 #include <fstream>
 #include <chrono>
 #include <opencv2/opencv.hpp>
@@ -91,15 +93,11 @@ int callback(RKLLMResult *result, void *userdata, LLMCallState state)
     }
     else if (state == RKLLM_RUN_ERROR)
     {
-        printf("\\run error\n");
+        fprintf(stderr, "Inference callback reported an error.\n");
     }
-    else if (state == RKLLM_RUN_NORMAL)
+    else if (state == RKLLM_RUN_NORMAL && result && result->text)
     {
         printf("%s", result->text);
-        // for(int i=0; i<result->num; i++)
-        // {
-        //     printf("%d token_id: %d logprob: %f\n", i, result->tokens[i].id, result->tokens[i].logprob);
-        // }
     }
     return 0;
 }
@@ -134,11 +132,57 @@ static bool is_empty_arg(const char* arg)
     return arg == NULL || arg[0] == '\0';
 }
 
+static const char* const qwen35_image_question = "<image>What is in the image?";
+
+// This example targets one Qwen3.5-0.8B prompt with the default chat template
+// and thinking disabled. RKLLM_LOG_LEVEL=2 shows 21 tokens before expansion:
+// four before <|image_pad|> and sixteen after it. Re-tokenize if either changes.
+static bool make_qwen35_positions(size_t width, size_t height, size_t image_tokens,
+                                  std::vector<int32_t>& positions)
+{
+    const size_t stride = 16 * 2; // Patch size times spatial merge factor.
+    const size_t rows = height / stride;
+    const size_t cols = width / stride;
+    if (!rows || !cols || height % stride || width % stride || rows * cols != image_tokens) {
+        return false;
+    }
+
+    const size_t before = 4;
+    const size_t after = 16;
+    const size_t count = before + image_tokens + after;
+    // Axis-major [T,H,W]. Runtime generates KV cache positions separately.
+    positions.resize(3 * count);
+    int32_t* t = positions.data();
+    int32_t* h = t + count;
+    int32_t* w = h + count;
+    for (size_t i = 0; i < before; ++i) {
+        t[i] = h[i] = w[i] = static_cast<int32_t>(i);
+    }
+    for (size_t i = 0; i < image_tokens; ++i) {
+        t[before + i] = static_cast<int32_t>(before);
+        h[before + i] = static_cast<int32_t>(before + i / cols);
+        w[before + i] = static_cast<int32_t>(before + i % cols);
+    }
+    const size_t next = before + std::max(rows, cols);
+    for (size_t i = 0; i < after; ++i) {
+        const size_t token = before + image_tokens + i;
+        t[token] = h[token] = w[token] = static_cast<int32_t>(next + i);
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
-    if (argc < 10) {
+    bool use_qwen35_mrope = false;
+    for (int i = 10; i < argc; ++i) {
+        if (strcmp(argv[i], "--qwen35-mrope") == 0) {
+            use_qwen35_mrope = true;
+        }
+    }
+    if (argc < 10 || argc > 16 || (use_qwen35_mrope && argc != 11)) {
         std::cerr << "Usage: " << argv[0]
-                << " image_path img_encoder_model_path audio_path aud_encoder_model_path llm_model_path max_new_tokens max_context_len rknn_core_num platform "
+                << " image_path img_encoder_model_path audio_path aud_encoder_model_path llm_model_path max_new_tokens max_context_len rknn_core_num platform\n"
+                << "  Optional: [img_start img_end img_content [audio_start audio_end audio_content]] or --qwen35-mrope\n"
                 << "  platform: rk3588 | rk3576 | rk3562 | rv1126b\n"
                 << "  Note: pass \"\" for image_path/img_encoder_model_path or audio_path/aud_encoder_model_path to disable that modality\n";
         return -1;
@@ -187,35 +231,23 @@ int main(int argc, char** argv)
     const char* audio_end     = "<audio|>";
     const char* audio_content = "<|audio|>";
 
-    // Gemma4
-    // const char* img_start   = "<|image>";
-    // const char* img_end     = "<image|>";
-    // const char* img_content = "<|image|>";
-
-    //DeepSeekOCR
-    // img_start   = "";
-    // img_end     = "";
-    // img_content = "<｜▁pad▁｜>";
-
-    if (argc > 10) img_start   = argv[10];
+    if (use_qwen35_mrope && !enable_image) {
+        std::cerr << "--qwen35-mrope requires an image and its encoder.\n";
+        return 1;
+    }
+    if (argc > 10 && !use_qwen35_mrope) img_start   = argv[10];
     if (argc > 11) img_end     = argv[11];
     if (argc > 12) img_content = argv[12];
     if (argc > 13) audio_start   = argv[13];
     if (argc > 14) audio_end     = argv[14];
     if (argc > 15) audio_content = argv[15];
 
-    std::cerr << "[Warning] Using img_start/img_end/img_content: "
-                << img_start << " , "
-                << img_end << " , "
-                << img_content
-                << ". Please customize these values according to your model, "
-                << "otherwise the output may be incorrect.\n";
-    std::cerr << "[Warning] Using audio_start/audio_end/audio_content: "
-            << audio_start << " , "
-            << audio_end << " , "
-            << audio_content
-            << ". Please customize these values according to your model, "
-            << "otherwise the output may be incorrect.\n";
+    if (enable_image) {
+        printf("Image tokens: %s %s %s\n", img_start, img_end, img_content);
+    }
+    if (enable_audio) {
+        printf("Audio tokens: %s %s %s\n", audio_start, audio_end, audio_content);
+    }
 
     int ret;
     int exit_code = 0;
@@ -234,8 +266,10 @@ int main(int argc, char** argv)
     auto load_time = std::chrono::duration_cast<std::chrono::microseconds>(t_load_end_us - t_start_us);
     printf("%s: LLM Model loaded in %8.2f ms\n", __func__, load_time.count() / 1000.0);
 
-    rknn_app_context_t rknn_app_ctx;
-    memset(&rknn_app_ctx, 0, sizeof(rknn_app_context_t));
+    // Both cleanup paths are reachable even if the image encoder fails first.
+    rknn_app_context_t rknn_app_ctx = {};
+    rknn_audio_context_t rknn_audio_ctx = {};
+    audio_buffer_t audio = {};
 
     const int core_num = atoi(argv[8]);
 
@@ -263,6 +297,11 @@ int main(int argc, char** argv)
             
         // The image is read in BGR format
         cv::Mat img = cv::imread(image_path);
+        if (img.empty()) {
+            std::cerr << "Cannot read image " << image_path << "\n";
+            exit_code = 1;
+            goto exit_cleanup;
+        }
         cv::cvtColor(img, img, cv::COLOR_BGR2RGB);
 
         // Expand the image into a square and fill it with the specified background color (According the modeling_minicpmv.py)
@@ -279,7 +318,7 @@ int main(int argc, char** argv)
         n_image_tokens = rknn_app_ctx.model_image_token;
         size_t image_embed_len = rknn_app_ctx.model_embed_size;
         size_t n_embed_output = rknn_app_ctx.io_num.n_output;
-        int rkllm_image_embed_len = n_image_tokens * image_embed_len * n_embed_output;
+        const size_t rkllm_image_embed_len = n_image_tokens * image_embed_len * n_embed_output;
         img_vec = (float*)malloc(rkllm_image_embed_len * sizeof(float));
         if (!img_vec) {
             printf("malloc img_vec fail!\n");
@@ -301,10 +340,6 @@ int main(int argc, char** argv)
     }
 
     // ---- Audio encoder ----
-    rknn_audio_context_t rknn_audio_ctx;
-    memset(&rknn_audio_ctx, 0, sizeof(rknn_audio_context_t));
-    audio_buffer_t audio;
-    memset(&audio, 0, sizeof(audio_buffer_t));
     if (enable_audio) {
         t_start_us = std::chrono::high_resolution_clock::now();
         ret = init_audioenc(aud_encoder_model_path, &rknn_audio_ctx, core_num);
@@ -355,7 +390,7 @@ int main(int argc, char** argv)
         printf("audio_embed_size=%zu, n_audio_output=%zu, total_embed_dim=%zu\n",
             audio_embed_size, n_audio_output, audio_embed_size * n_audio_output);
 
-        int rkllm_audio_embed_len = n_audio_tokens_total * audio_embed_size * n_audio_output;
+        const size_t rkllm_audio_embed_len = n_audio_tokens_total * audio_embed_size * n_audio_output;
         audio_vec = (float*)malloc(rkllm_audio_embed_len * sizeof(float));
         if (!audio_vec) {
             printf("malloc audio_vec fail!\n");
@@ -391,9 +426,6 @@ int main(int argc, char** argv)
             actual_len, n_frame, n_audio_tokens, n_audio_tokens_total);
     }
     
-    RKLLMInput rkllm_input;
-    memset(&rkllm_input, 0, sizeof(RKLLMInput));
-
     RKLLMInferParam rkllm_infer_params;
     memset(&rkllm_infer_params, 0, sizeof(RKLLMInferParam));
 
@@ -403,7 +435,7 @@ int main(int argc, char** argv)
 
     if (enable_image) {
         pre_input.push_back("<image>这张图片中有什么？");
-        pre_input.push_back("<image>What is in the image?");
+        pre_input.push_back(qwen35_image_question);
     }
     if (enable_audio && n_audio_tokens != 0) {
         pre_input.push_back("<audio>这段音频说了什么？");
@@ -422,7 +454,13 @@ int main(int argc, char** argv)
         std::string input_str;
         printf("\n");
         printf("user: ");
-        std::getline(std::cin, input_str);
+        if (!std::getline(std::cin, input_str)) {
+            if (!std::cin.eof()) {
+                std::cerr << "Failed to read input.\n";
+                exit_code = 1;
+            }
+            break;
+        }
         if (input_str == "exit")
         {
             break;
@@ -432,7 +470,8 @@ int main(int argc, char** argv)
             ret = rkllm_clear_kv_cache(llmHandle, 1, nullptr, nullptr);
             if (ret != 0)
             {
-                printf("clear kv cache failed!\n");
+                std::cerr << "rkllm_clear_kv_cache failed (" << ret << ")\n";
+                exit_code = 1;
             }
             continue;
         }
@@ -446,7 +485,8 @@ int main(int argc, char** argv)
         }
 
         bool has_image = enable_image && (input_str.find("<image>") != std::string::npos);
-        bool has_audio = enable_audio && (input_str.find("<audio>") != std::string::npos);
+        bool has_audio = n_audio_tokens > 0 && (input_str.find("<audio>") != std::string::npos);
+        RKLLMInput rkllm_input = {};
         if (!has_audio && !has_image)
         {
             rkllm_input.input_type = RKLLM_INPUT_PROMPT;
@@ -456,7 +496,7 @@ int main(int argc, char** argv)
             rkllm_input.input_type = RKLLM_INPUT_MULTIMODAL;
             rkllm_input.role = "user";
             rkllm_input.multimodal_input.prompt = (char*)input_str.c_str();
-            if (has_image && enable_image) {
+            if (has_image) {
                 rkllm_input.multimodal_input.image.image_embed = img_vec;
                 rkllm_input.multimodal_input.image.n_image_tokens = n_image_tokens;
                 rkllm_input.multimodal_input.image.n_image = 1;
@@ -466,7 +506,7 @@ int main(int argc, char** argv)
                 rkllm_input.multimodal_input.image.image_height = image_height;
                 rkllm_input.multimodal_input.image.image_width = image_width;
             }
-            if (has_audio && enable_audio) {
+            if (has_audio) {
                 rkllm_input.multimodal_input.audio.audio_embed = audio_vec;
                 rkllm_input.multimodal_input.audio.n_audio_tokens = n_audio_tokens;
                 rkllm_input.multimodal_input.audio.n_audio = 1;
@@ -475,36 +515,39 @@ int main(int argc, char** argv)
                 rkllm_input.multimodal_input.audio.audio_content = audio_content;
             }
         }
+
+        // External positions disable automatic prefix reuse. Keep the array alive until rkllm_run returns.
+        std::vector<int32_t> position_ids;
+        if (use_qwen35_mrope && has_image && input_str == qwen35_image_question) {
+            if (!make_qwen35_positions(image_width, image_height, n_image_tokens, position_ids)) {
+                std::cerr << "Qwen3.5 MRoPE image grid does not match the encoder output.\n";
+                exit_code = 1;
+                continue;
+            }
+            rkllm_input.position_ids = position_ids.data();
+            rkllm_input.n_position_ids = position_ids.size();
+        }
+
         printf("robot: ");
-        rkllm_run(llmHandle, &rkllm_input, &rkllm_infer_params, NULL);
+        ret = rkllm_run(llmHandle, &rkllm_input, &rkllm_infer_params, nullptr);
+        if (ret != 0) {
+            std::cerr << "rkllm_run failed (" << ret << ")\n";
+            exit_code = 1;
+        }
     }
 
 exit_cleanup:
-    if (enable_image) {
-        ret = release_imgenc(&rknn_app_ctx);
-        if (ret != 0) {
-            printf("release_imgenc fail! ret=%d\n", ret);
-        }
-        if (img_vec) {
-            free(img_vec);
-            img_vec = NULL;
-        }
+    if (rknn_app_ctx.rknn_ctx && release_imgenc(&rknn_app_ctx) != 0) {
+        std::cerr << "Failed to release the image encoder.\n";
+        exit_code = 1;
     }
-    if (enable_audio) {
-        ret = release_audioenc(&rknn_audio_ctx);
-        if (ret != 0) {
-            printf("release_audioenc fail! ret=%d\n", ret);
-        }
-        if (audio_vec) {
-            free(audio_vec);
-            audio_vec = NULL;
-        }
-        if (audio.data) {
-            free(audio.data);
-            audio.data = NULL;
-        }
+    if (rknn_audio_ctx.rknn_ctx && release_audioenc(&rknn_audio_ctx) != 0) {
+        std::cerr << "Failed to release the audio encoder.\n";
+        exit_code = 1;
     }
+    free(img_vec);
+    free(audio_vec);
+    free(audio.data);
     rkllm_destroy(llmHandle);
-
     return exit_code;
 }
